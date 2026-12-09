@@ -437,7 +437,11 @@ REVOKE ALL ON recorrente_reajuste FROM anon;
 REVOKE ALL ON SEQUENCE recorrente_reajuste_id_recorrente_reajuste_seq FROM anon;
 GRANT SELECT, INSERT, UPDATE, DELETE ON recorrente_reajuste TO authenticated;
 GRANT USAGE, SELECT ON SEQUENCE recorrente_reajuste_id_recorrente_reajuste_seq TO authenticated;
-`,a=`-- Só para testes e para o modo local (PGlite). NÃO rodar no Supabase: lá o schema auth já existe.
+`,a=`-- Fixo pago sem ação (desconto em folha, débito automático): o mês conta como pago quando chega a data.
+ALTER TABLE recorrente ADD COLUMN debito_automatico BOOLEAN NOT NULL DEFAULT FALSE;
+-- dia_vencimento passa a ser o N-ésimo dia útil do mês (ex.: 5º dia útil)
+ALTER TABLE recorrente ADD COLUMN dia_util BOOLEAN NOT NULL DEFAULT FALSE;
+`,o=`-- Só para testes e para o modo local (PGlite). NÃO rodar no Supabase: lá o schema auth já existe.
 -- Simula auth.uid() e auth.jwt() lendo configurações da sessão.
 CREATE SCHEMA IF NOT EXISTS auth;
 CREATE OR REPLACE FUNCTION auth.uid() RETURNS UUID LANGUAGE sql STABLE AS $$
@@ -452,4 +456,4 @@ DO $$ BEGIN
 END $$;
 GRANT USAGE ON SCHEMA auth TO authenticated, anon;
 GRANT USAGE ON SCHEMA public TO authenticated, anon;
-`,o=[{nome:`001_estrutura.sql`,sql:e},{nome:`002_seguranca.sql`,sql:t},{nome:`003_financiamento.sql`,sql:n},{nome:`004_faturas_anteriores.sql`,sql:r},{nome:`005_reajuste.sql`,sql:i}],s=a;export{s as AUTH_SIMULADO,o as MIGRACOES};
+`,s=[{nome:`001_estrutura.sql`,sql:e},{nome:`002_seguranca.sql`,sql:t},{nome:`003_financiamento.sql`,sql:n},{nome:`004_faturas_anteriores.sql`,sql:r},{nome:`005_reajuste.sql`,sql:i},{nome:`006_debito_automatico.sql`,sql:a}],c=o;export{c as AUTH_SIMULADO,s as MIGRACOES};
