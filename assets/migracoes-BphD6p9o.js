@@ -379,7 +379,45 @@ END $$;
 
 REVOKE EXECUTE ON FUNCTION criar_financiamento(JSONB), antecipar_financiamento(INTEGER, DATE, INTEGER, JSONB) FROM PUBLIC, anon;
 GRANT  EXECUTE ON FUNCTION criar_financiamento(JSONB), antecipar_financiamento(INTEGER, DATE, INTEGER, JSONB) TO authenticated;
-`,r=`-- Só para testes e para o modo local (PGlite). NÃO rodar no Supabase: lá o schema auth já existe.
+`,r=`-- Ao importar uma fatura com compras parceladas antigas, as parcelas anteriores caem em faturas passadas
+-- que já foram pagas fora do app. Esta função marca essas faturas como pagas (sem conta: não mexe no saldo).
+CREATE FUNCTION quitar_faturas_anteriores(p_id_cartao INTEGER, p_competencia CHAR(7)) RETURNS INTEGER
+  LANGUAGE plpgsql SET search_path = public AS $$
+DECLARE v_n INTEGER;
+BEGIN
+  INSERT INTO fatura (id_cartao, competencia, valor_pago_centavos, data_pagamento, id_conta)
+  SELECT c.id_cartao, p.competencia, sum(p.valor_centavos),
+         (p.competencia || '-01')::DATE + (LEAST(ca.dia_vencimento,
+            EXTRACT(DAY FROM ((p.competencia || '-01')::DATE + INTERVAL '1 month' - INTERVAL '1 day'))::INTEGER) - 1),
+         NULL
+    FROM parcela p
+    JOIN compra c  ON c.id_compra = p.id_compra
+    JOIN cartao ca ON ca.id_cartao = c.id_cartao
+   WHERE c.id_cartao = p_id_cartao AND p.competencia < p_competencia
+     AND NOT EXISTS (SELECT 1 FROM fatura f WHERE f.id_cartao = c.id_cartao AND f.competencia = p.competencia)
+   GROUP BY c.id_cartao, p.competencia, ca.dia_vencimento
+  HAVING sum(p.valor_centavos) > 0;
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  RETURN v_n;
+END $$;
+REVOKE EXECUTE ON FUNCTION quitar_faturas_anteriores(INTEGER, CHAR) FROM PUBLIC, anon;
+GRANT  EXECUTE ON FUNCTION quitar_faturas_anteriores(INTEGER, CHAR) TO authenticated;
+
+-- Acerto do que já foi importado: faturas anteriores à 1ª fatura importada de cada cartão
+DO $$
+DECLARE r RECORD;
+BEGIN
+  FOR r IN SELECT id_cartao, min(competencia) AS competencia FROM importacao WHERE id_cartao IS NOT NULL AND competencia IS NOT NULL GROUP BY id_cartao LOOP
+    PERFORM quitar_faturas_anteriores(r.id_cartao, r.competencia);
+  END LOOP;
+END $$;
+
+-- Descrição de compra importada sem o "(Parcela 01 de 02)": o app já mostra a parcela
+UPDATE compra
+   SET descricao = btrim(regexp_replace(regexp_replace(descricao, '[\\s\\-–]*\\(?\\s*parc(ela)?\\.?\\s*\\d{1,3}\\s*(/|de)\\s*\\d{1,3}\\s*\\)?', '', 'i'), '\\s+', ' ', 'g'))
+ WHERE origem = 'IMPORT' AND descricao ~* 'parc(ela)?\\.?\\s*\\d{1,3}\\s*(/|de)\\s*\\d{1,3}'
+   AND btrim(regexp_replace(descricao, '[\\s\\-–]*\\(?\\s*parc(ela)?\\.?\\s*\\d{1,3}\\s*(/|de)\\s*\\d{1,3}\\s*\\)?', '', 'i')) <> '';
+`,i=`-- Só para testes e para o modo local (PGlite). NÃO rodar no Supabase: lá o schema auth já existe.
 -- Simula auth.uid() e auth.jwt() lendo configurações da sessão.
 CREATE SCHEMA IF NOT EXISTS auth;
 CREATE OR REPLACE FUNCTION auth.uid() RETURNS UUID LANGUAGE sql STABLE AS $$
@@ -394,4 +432,4 @@ DO $$ BEGIN
 END $$;
 GRANT USAGE ON SCHEMA auth TO authenticated, anon;
 GRANT USAGE ON SCHEMA public TO authenticated, anon;
-`,i=[{nome:`001_estrutura.sql`,sql:e},{nome:`002_seguranca.sql`,sql:t},{nome:`003_financiamento.sql`,sql:n}],a=r;export{a as AUTH_SIMULADO,i as MIGRACOES};
+`,a=[{nome:`001_estrutura.sql`,sql:e},{nome:`002_seguranca.sql`,sql:t},{nome:`003_financiamento.sql`,sql:n},{nome:`004_faturas_anteriores.sql`,sql:r}],o=i;export{o as AUTH_SIMULADO,a as MIGRACOES};
