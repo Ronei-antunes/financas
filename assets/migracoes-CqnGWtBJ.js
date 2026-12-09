@@ -306,7 +306,80 @@ END $$;
 
 REVOKE EXECUTE ON FUNCTION meu_usuario(), entrar_casa(TEXT), criar_compra(JSONB), antecipar_parcelas(INTEGER, JSONB), importar(JSONB), usuario_atual(), eh_membro() FROM PUBLIC, anon;
 GRANT  EXECUTE ON FUNCTION meu_usuario(), entrar_casa(TEXT), criar_compra(JSONB), antecipar_parcelas(INTEGER, JSONB), importar(JSONB), usuario_atual(), eh_membro() TO authenticated;
-`,n=`-- Só para testes e para o modo local (PGlite). NÃO rodar no Supabase: lá o schema auth já existe.
+`,n=`-- Parcelados fora do cartão: carro, empréstimo, carnê, consórcio.
+CREATE TABLE financiamento (
+  id_financiamento        SERIAL PRIMARY KEY,
+  descricao               VARCHAR(80)  NOT NULL,
+  id_categoria            INTEGER      REFERENCES categoria(id_categoria),
+  id_conta                INTEGER      REFERENCES conta(id_conta),
+  dia_vencimento          SMALLINT     NOT NULL CHECK (dia_vencimento BETWEEN 1 AND 31),
+  quantidade_parcelas     SMALLINT     NOT NULL CHECK (quantidade_parcelas BETWEEN 1 AND 600),
+  id_usuario              INTEGER      REFERENCES usuario(id_usuario) DEFAULT usuario_atual(),
+  criado_em               TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+CREATE TABLE financiamento_parcela (
+  id_financiamento_parcela SERIAL PRIMARY KEY,
+  id_financiamento        INTEGER      NOT NULL REFERENCES financiamento(id_financiamento) ON DELETE CASCADE,
+  numero_parcela          SMALLINT     NOT NULL CHECK (numero_parcela >= 1),
+  competencia             CHAR(7)      NOT NULL CHECK (competencia ~ '^\\d{4}-(0[1-9]|1[0-2])$'),
+  valor_centavos          BIGINT       NOT NULL CHECK (valor_centavos > 0),
+  pago                    BOOLEAN      NOT NULL DEFAULT FALSE,
+  -- pago sem data = parcela anterior ao uso do app (não mexe no saldo das contas)
+  data_pagamento          DATE,
+  valor_pago_centavos     BIGINT       CHECK (valor_pago_centavos > 0),
+  id_conta                INTEGER      REFERENCES conta(id_conta),
+  antecipada              BOOLEAN      NOT NULL DEFAULT FALSE,
+  UNIQUE (id_financiamento, numero_parcela),
+  CHECK (pago OR (data_pagamento IS NULL AND valor_pago_centavos IS NULL))
+);
+CREATE INDEX financiamento_parcela_competencia ON financiamento_parcela (competencia);
+
+ALTER TABLE financiamento         ENABLE ROW LEVEL SECURITY;
+ALTER TABLE financiamento_parcela ENABLE ROW LEVEL SECURITY;
+CREATE POLICY membro_tudo ON financiamento         FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+CREATE POLICY membro_tudo ON financiamento_parcela FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+REVOKE ALL ON financiamento, financiamento_parcela FROM anon;
+REVOKE ALL ON SEQUENCE financiamento_id_financiamento_seq, financiamento_parcela_id_financiamento_parcela_seq FROM anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON financiamento, financiamento_parcela TO authenticated;
+GRANT USAGE, SELECT ON SEQUENCE financiamento_id_financiamento_seq, financiamento_parcela_id_financiamento_parcela_seq TO authenticated;
+
+-- p = {financiamento: {...}, parcelas: [{numero, competencia, valor, pago}]}
+CREATE FUNCTION criar_financiamento(p JSONB) RETURNS INTEGER
+  LANGUAGE plpgsql SET search_path = public AS $$
+DECLARE
+  v_id INTEGER;
+  f JSONB := p -> 'financiamento';
+BEGIN
+  IF jsonb_array_length(p -> 'parcelas') <> (f ->> 'quantidade_parcelas')::INTEGER THEN
+    RAISE EXCEPTION 'Quantidade de parcelas não confere';
+  END IF;
+  INSERT INTO financiamento (descricao, id_categoria, id_conta, dia_vencimento, quantidade_parcelas)
+  VALUES (f ->> 'descricao', nullif(f ->> 'id_categoria', '')::INTEGER, nullif(f ->> 'id_conta', '')::INTEGER,
+          (f ->> 'dia_vencimento')::SMALLINT, (f ->> 'quantidade_parcelas')::SMALLINT)
+  RETURNING id_financiamento INTO v_id;
+  INSERT INTO financiamento_parcela (id_financiamento, numero_parcela, competencia, valor_centavos, pago)
+  SELECT v_id, (x ->> 'numero')::SMALLINT, x ->> 'competencia', (x ->> 'valor')::BIGINT, coalesce((x ->> 'pago')::BOOLEAN, FALSE)
+    FROM jsonb_array_elements(p -> 'parcelas') x;
+  RETURN v_id;
+END $$;
+
+-- Antecipação/quitação: p_parcelas = [{numero, valor_pago}] já calculadas pela regra
+CREATE FUNCTION antecipar_financiamento(p_id_financiamento INTEGER, p_data DATE, p_id_conta INTEGER, p_parcelas JSONB) RETURNS VOID
+  LANGUAGE plpgsql SET search_path = public AS $$
+DECLARE v_n INTEGER;
+BEGIN
+  UPDATE financiamento_parcela fp
+     SET pago = TRUE, data_pagamento = p_data, valor_pago_centavos = (x ->> 'valor_pago')::BIGINT, id_conta = p_id_conta, antecipada = TRUE
+    FROM jsonb_array_elements(p_parcelas) x
+   WHERE fp.id_financiamento = p_id_financiamento AND fp.numero_parcela = (x ->> 'numero')::SMALLINT AND NOT fp.pago;
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  IF v_n <> jsonb_array_length(p_parcelas) THEN RAISE EXCEPTION 'Alguma parcela já estava paga; recarregue a tela'; END IF;
+END $$;
+
+REVOKE EXECUTE ON FUNCTION criar_financiamento(JSONB), antecipar_financiamento(INTEGER, DATE, INTEGER, JSONB) FROM PUBLIC, anon;
+GRANT  EXECUTE ON FUNCTION criar_financiamento(JSONB), antecipar_financiamento(INTEGER, DATE, INTEGER, JSONB) TO authenticated;
+`,r=`-- Só para testes e para o modo local (PGlite). NÃO rodar no Supabase: lá o schema auth já existe.
 -- Simula auth.uid() e auth.jwt() lendo configurações da sessão.
 CREATE SCHEMA IF NOT EXISTS auth;
 CREATE OR REPLACE FUNCTION auth.uid() RETURNS UUID LANGUAGE sql STABLE AS $$
@@ -321,4 +394,4 @@ DO $$ BEGIN
 END $$;
 GRANT USAGE ON SCHEMA auth TO authenticated, anon;
 GRANT USAGE ON SCHEMA public TO authenticated, anon;
-`,r=[{nome:`001_estrutura.sql`,sql:e},{nome:`002_seguranca.sql`,sql:t}],i=n;export{i as AUTH_SIMULADO,r as MIGRACOES};
+`,i=[{nome:`001_estrutura.sql`,sql:e},{nome:`002_seguranca.sql`,sql:t},{nome:`003_financiamento.sql`,sql:n}],a=r;export{a as AUTH_SIMULADO,i as MIGRACOES};
