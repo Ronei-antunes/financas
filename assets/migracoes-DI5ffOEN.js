@@ -1,0 +1,324 @@
+var e=`-- Finanças da casa: estrutura inicial (Supabase / Postgres)
+-- Dinheiro em centavos (BIGINT). Datas em DATE. Competência = 'AAAA-MM'.
+-- Login é do Supabase Auth (auth.users); "usuario" liga a pessoa da casa ao login.
+
+CREATE TABLE usuario (
+  id_usuario      SERIAL PRIMARY KEY,
+  id_auth         UUID         NOT NULL UNIQUE,
+  nome            VARCHAR(60)  NOT NULL,
+  email           VARCHAR(120) NOT NULL,
+  ativo           BOOLEAN      NOT NULL DEFAULT TRUE,
+  criado_em       TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+-- e-mails autorizados a entrar na casa (além do primeiro usuário)
+CREATE TABLE convite (
+  id_convite      SERIAL PRIMARY KEY,
+  email           VARCHAR(120) NOT NULL UNIQUE CHECK (email = lower(email)),
+  criado_em       TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+CREATE FUNCTION usuario_atual() RETURNS INTEGER
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT id_usuario FROM usuario WHERE id_auth = auth.uid() AND ativo
+$$;
+
+CREATE FUNCTION eh_membro() RETURNS BOOLEAN
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT EXISTS (SELECT 1 FROM usuario WHERE id_auth = auth.uid() AND ativo)
+$$;
+
+CREATE TABLE categoria (
+  id_categoria    SERIAL PRIMARY KEY,
+  nome            VARCHAR(40)  NOT NULL,
+  tipo            CHAR(1)      NOT NULL CHECK (tipo IN ('D','R')),
+  ativo           BOOLEAN      NOT NULL DEFAULT TRUE,
+  UNIQUE (nome, tipo)
+);
+
+CREATE TABLE conta (
+  id_conta                SERIAL PRIMARY KEY,
+  nome                    VARCHAR(40)  NOT NULL,
+  tipo                    VARCHAR(12)  NOT NULL CHECK (tipo IN ('CORRENTE','POUPANCA','DINHEIRO','DIGITAL','INVESTIMENTO')),
+  banco                   VARCHAR(40),
+  saldo_inicial_centavos  BIGINT       NOT NULL DEFAULT 0,
+  ativo                   BOOLEAN      NOT NULL DEFAULT TRUE
+);
+
+CREATE TABLE cartao (
+  id_cartao               SERIAL PRIMARY KEY,
+  nome                    VARCHAR(40)  NOT NULL,
+  banco                   VARCHAR(40)  NOT NULL,
+  bandeira                VARCHAR(20),
+  final_cartao            VARCHAR(4),
+  limite_centavos         BIGINT       NOT NULL DEFAULT 0 CHECK (limite_centavos >= 0),
+  dia_fechamento          SMALLINT     NOT NULL CHECK (dia_fechamento BETWEEN 1 AND 31),
+  dia_vencimento          SMALLINT     NOT NULL CHECK (dia_vencimento BETWEEN 1 AND 31),
+  id_conta_pagamento      INTEGER      REFERENCES conta(id_conta),
+  id_usuario_titular      INTEGER      REFERENCES usuario(id_usuario),
+  ativo                   BOOLEAN      NOT NULL DEFAULT TRUE
+);
+
+CREATE TABLE compra (
+  id_compra               SERIAL PRIMARY KEY,
+  id_cartao               INTEGER      NOT NULL REFERENCES cartao(id_cartao),
+  data_compra             DATE         NOT NULL,
+  descricao               VARCHAR(120) NOT NULL,
+  id_categoria            INTEGER      REFERENCES categoria(id_categoria),
+  valor_total_centavos    BIGINT       NOT NULL CHECK (valor_total_centavos <> 0),
+  quantidade_parcelas     SMALLINT     NOT NULL CHECK (quantidade_parcelas BETWEEN 1 AND 120),
+  origem                  VARCHAR(10)  NOT NULL DEFAULT 'MANUAL',
+  id_usuario              INTEGER      REFERENCES usuario(id_usuario) DEFAULT usuario_atual(),
+  criado_em               TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+CREATE TABLE parcela (
+  id_parcela              SERIAL PRIMARY KEY,
+  id_compra               INTEGER      NOT NULL REFERENCES compra(id_compra) ON DELETE CASCADE,
+  numero_parcela          SMALLINT     NOT NULL,
+  competencia             CHAR(7)      NOT NULL,
+  competencia_original    CHAR(7)      NOT NULL,
+  valor_centavos          BIGINT       NOT NULL,
+  antecipada              BOOLEAN      NOT NULL DEFAULT FALSE,
+  UNIQUE (id_compra, numero_parcela)
+);
+CREATE INDEX ix_parcela_competencia ON parcela (competencia);
+
+-- Pagamento de fatura (a fatura em si é calculada pelas parcelas da competência)
+CREATE TABLE fatura (
+  id_fatura               SERIAL PRIMARY KEY,
+  id_cartao               INTEGER      NOT NULL REFERENCES cartao(id_cartao),
+  competencia             CHAR(7)      NOT NULL,
+  valor_pago_centavos     BIGINT       NOT NULL,
+  data_pagamento          DATE         NOT NULL,
+  id_conta                INTEGER      REFERENCES conta(id_conta),
+  id_usuario              INTEGER      REFERENCES usuario(id_usuario) DEFAULT usuario_atual(),
+  UNIQUE (id_cartao, competencia)
+);
+
+-- Despesas e receitas fixas (modelo)
+CREATE TABLE recorrente (
+  id_recorrente           SERIAL PRIMARY KEY,
+  tipo                    CHAR(1)      NOT NULL CHECK (tipo IN ('D','R')),
+  descricao               VARCHAR(80)  NOT NULL,
+  id_categoria            INTEGER      REFERENCES categoria(id_categoria),
+  dia_vencimento          SMALLINT     NOT NULL CHECK (dia_vencimento BETWEEN 1 AND 31),
+  valor_centavos          BIGINT       NOT NULL CHECK (valor_centavos >= 0),
+  valor_estimado          BOOLEAN      NOT NULL DEFAULT FALSE,
+  competencia_inicio      CHAR(7)      NOT NULL,
+  competencia_fim         CHAR(7),
+  id_conta                INTEGER      REFERENCES conta(id_conta),
+  ativo                   BOOLEAN      NOT NULL DEFAULT TRUE
+);
+
+-- O que aconteceu com a recorrente no mês (valor real, pago)
+CREATE TABLE recorrente_mes (
+  id_recorrente_mes       SERIAL PRIMARY KEY,
+  id_recorrente           INTEGER      NOT NULL REFERENCES recorrente(id_recorrente) ON DELETE CASCADE,
+  competencia             CHAR(7)      NOT NULL,
+  valor_real_centavos     BIGINT,
+  pago                    BOOLEAN      NOT NULL DEFAULT FALSE,
+  data_pagamento          DATE,
+  id_conta                INTEGER      REFERENCES conta(id_conta),
+  id_usuario              INTEGER      REFERENCES usuario(id_usuario) DEFAULT usuario_atual(),
+  UNIQUE (id_recorrente, competencia)
+);
+
+-- Despesas e receitas avulsas (Pix, débito, dinheiro, boleto, transferência)
+CREATE TABLE lancamento (
+  id_lancamento           SERIAL PRIMARY KEY,
+  tipo                    CHAR(1)      NOT NULL CHECK (tipo IN ('D','R')),
+  data_lancamento         DATE         NOT NULL,
+  descricao               VARCHAR(120) NOT NULL,
+  valor_centavos          BIGINT       NOT NULL CHECK (valor_centavos > 0),
+  id_categoria            INTEGER      REFERENCES categoria(id_categoria),
+  id_conta                INTEGER      REFERENCES conta(id_conta),
+  forma                   VARCHAR(12)  NOT NULL DEFAULT 'PIX' CHECK (forma IN ('PIX','DEBITO','DINHEIRO','BOLETO','TRANSFERENCIA','OUTRO')),
+  pago                    BOOLEAN      NOT NULL DEFAULT TRUE,
+  codigo_barras           VARCHAR(48),
+  origem                  VARCHAR(10)  NOT NULL DEFAULT 'MANUAL',
+  id_usuario              INTEGER      REFERENCES usuario(id_usuario) DEFAULT usuario_atual(),
+  criado_em               TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_lancamento_data ON lancamento (data_lancamento);
+
+CREATE TABLE importacao (
+  id_importacao           SERIAL PRIMARY KEY,
+  nome_arquivo            VARCHAR(200) NOT NULL,
+  formato                 VARCHAR(4)   NOT NULL,
+  id_cartao               INTEGER      REFERENCES cartao(id_cartao),
+  id_conta                INTEGER      REFERENCES conta(id_conta),
+  competencia             CHAR(7),
+  quantidade_itens        INTEGER      NOT NULL DEFAULT 0,
+  id_usuario              INTEGER      REFERENCES usuario(id_usuario) DEFAULT usuario_atual(),
+  criado_em               TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+CREATE TABLE importacao_item (
+  id_importacao_item      SERIAL PRIMARY KEY,
+  id_importacao           INTEGER      NOT NULL REFERENCES importacao(id_importacao) ON DELETE CASCADE,
+  chave_unica             TEXT         NOT NULL UNIQUE,
+  id_compra               INTEGER      REFERENCES compra(id_compra) ON DELETE CASCADE,
+  id_lancamento           INTEGER      REFERENCES lancamento(id_lancamento) ON DELETE CASCADE
+);
+
+INSERT INTO categoria (nome, tipo) VALUES
+  ('Mercado','D'),('Casa','D'),('Contas de consumo','D'),('Saúde','D'),('Carro','D'),('Transporte','D'),
+  ('Educação','D'),('Lazer','D'),('Restaurante','D'),('Assinaturas','D'),('Vestuário','D'),('Pets','D'),
+  ('Presentes','D'),('Impostos e taxas','D'),('Outros','D'),
+  ('Salário','R'),('Renda extra','R'),('Reembolso','R'),('Rendimentos','R'),('Outras receitas','R');
+`,t=`-- Segurança (RLS) e funções chamadas pelo app.
+-- Regra única: só quem está na tabela usuario (ativo) enxerga e altera os dados da casa.
+-- O papel "anon" (sem login) não acessa nada.
+
+-- ---------------------------------------------------------------- RLS
+ALTER TABLE usuario         ENABLE ROW LEVEL SECURITY;
+ALTER TABLE convite         ENABLE ROW LEVEL SECURITY;
+ALTER TABLE categoria       ENABLE ROW LEVEL SECURITY;
+ALTER TABLE conta           ENABLE ROW LEVEL SECURITY;
+ALTER TABLE cartao          ENABLE ROW LEVEL SECURITY;
+ALTER TABLE compra          ENABLE ROW LEVEL SECURITY;
+ALTER TABLE parcela         ENABLE ROW LEVEL SECURITY;
+ALTER TABLE fatura          ENABLE ROW LEVEL SECURITY;
+ALTER TABLE recorrente      ENABLE ROW LEVEL SECURITY;
+ALTER TABLE recorrente_mes  ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lancamento      ENABLE ROW LEVEL SECURITY;
+ALTER TABLE importacao      ENABLE ROW LEVEL SECURITY;
+ALTER TABLE importacao_item ENABLE ROW LEVEL SECURITY;
+
+-- usuario: membros leem e editam (nome/ativo); entrada só pela função entrar_casa
+CREATE POLICY usuario_ler     ON usuario FOR SELECT TO authenticated USING (eh_membro());
+CREATE POLICY usuario_alterar ON usuario FOR UPDATE TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+
+CREATE POLICY membro_tudo ON convite         FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+CREATE POLICY membro_tudo ON categoria       FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+CREATE POLICY membro_tudo ON conta           FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+CREATE POLICY membro_tudo ON cartao          FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+CREATE POLICY membro_tudo ON compra          FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+CREATE POLICY membro_tudo ON parcela         FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+CREATE POLICY membro_tudo ON fatura          FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+CREATE POLICY membro_tudo ON recorrente      FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+CREATE POLICY membro_tudo ON recorrente_mes  FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+CREATE POLICY membro_tudo ON lancamento      FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+CREATE POLICY membro_tudo ON importacao      FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+CREATE POLICY membro_tudo ON importacao_item FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+
+REVOKE ALL ON ALL TABLES    IN SCHEMA public FROM anon;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated;
+
+-- ---------------------------------------------------------------- entrada na casa
+-- Quem sou eu na casa (null se ainda não entrou)
+CREATE FUNCTION meu_usuario() RETURNS JSONB
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT to_jsonb(u) - 'id_auth' FROM usuario u WHERE u.id_auth = auth.uid()
+$$;
+
+-- O 1º login vira dono da casa; os demais só entram com convite pelo e-mail
+CREATE FUNCTION entrar_casa(p_nome TEXT) RETURNS JSONB
+  LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE
+  v_uid   UUID := auth.uid();
+  v_email TEXT := lower(coalesce(auth.jwt() ->> 'email', ''));
+BEGIN
+  IF v_uid IS NULL THEN RAISE EXCEPTION 'Faça login'; END IF;
+  IF EXISTS (SELECT 1 FROM usuario WHERE id_auth = v_uid) THEN RETURN meu_usuario(); END IF;
+  IF coalesce(trim(p_nome), '') = '' THEN RAISE EXCEPTION 'Nome é obrigatório'; END IF;
+  PERFORM pg_advisory_xact_lock(4242);
+  IF EXISTS (SELECT 1 FROM usuario) AND NOT EXISTS (SELECT 1 FROM convite WHERE email = v_email) THEN
+    RAISE EXCEPTION 'Este e-mail não foi convidado para a casa';
+  END IF;
+  INSERT INTO usuario (id_auth, nome, email) VALUES (v_uid, left(trim(p_nome), 60), v_email);
+  DELETE FROM convite WHERE email = v_email;
+  RETURN meu_usuario();
+END $$;
+
+-- ---------------------------------------------------------------- operações atômicas
+-- (SECURITY INVOKER: rodam com as permissões e o RLS de quem chama)
+
+-- p = {compra: {...}, parcelas: [{numero, competencia, valor}]}
+CREATE FUNCTION criar_compra(p JSONB) RETURNS INTEGER
+  LANGUAGE plpgsql SET search_path = public AS $$
+DECLARE
+  v_id INTEGER;
+  c JSONB := p -> 'compra';
+BEGIN
+  IF (SELECT coalesce(sum((x ->> 'valor')::BIGINT), 0) FROM jsonb_array_elements(p -> 'parcelas') x) <> (c ->> 'valor_total_centavos')::BIGINT
+     OR jsonb_array_length(p -> 'parcelas') <> (c ->> 'quantidade_parcelas')::INTEGER THEN
+    RAISE EXCEPTION 'Parcelas não fecham com o total da compra';
+  END IF;
+  INSERT INTO compra (id_cartao, data_compra, descricao, id_categoria, valor_total_centavos, quantidade_parcelas, origem)
+  VALUES ((c ->> 'id_cartao')::INTEGER, (c ->> 'data_compra')::DATE, c ->> 'descricao', nullif(c ->> 'id_categoria', '')::INTEGER,
+          (c ->> 'valor_total_centavos')::BIGINT, (c ->> 'quantidade_parcelas')::SMALLINT, coalesce(c ->> 'origem', 'MANUAL'))
+  RETURNING id_compra INTO v_id;
+  INSERT INTO parcela (id_compra, numero_parcela, competencia, competencia_original, valor_centavos)
+  SELECT v_id, (x ->> 'numero')::SMALLINT, x ->> 'competencia', x ->> 'competencia', (x ->> 'valor')::BIGINT
+    FROM jsonb_array_elements(p -> 'parcelas') x;
+  RETURN v_id;
+END $$;
+
+-- p_parcelas = [{numero, competencia, valor}] já calculadas pela regra de antecipação
+CREATE FUNCTION antecipar_parcelas(p_id_compra INTEGER, p_parcelas JSONB) RETURNS VOID
+  LANGUAGE plpgsql SET search_path = public AS $$
+BEGIN
+  UPDATE parcela p SET competencia = x ->> 'competencia', valor_centavos = (x ->> 'valor')::BIGINT, antecipada = TRUE
+    FROM jsonb_array_elements(p_parcelas) x
+   WHERE p.id_compra = p_id_compra AND p.numero_parcela = (x ->> 'numero')::SMALLINT;
+  UPDATE compra SET valor_total_centavos = (SELECT sum(valor_centavos) FROM parcela WHERE id_compra = p_id_compra)
+   WHERE id_compra = p_id_compra;
+END $$;
+
+-- p = {importacao: {...}, itens: [{chave, compra?, parcelas?, lancamento?}]}
+CREATE FUNCTION importar(p JSONB) RETURNS JSONB
+  LANGUAGE plpgsql SET search_path = public AS $$
+DECLARE
+  i JSONB; l JSONB;
+  v_imp INTEGER; v_compra INTEGER; v_lanc INTEGER;
+  v_criados INTEGER := 0; v_ignorados INTEGER := 0;
+BEGIN
+  INSERT INTO importacao (nome_arquivo, formato, id_cartao, id_conta, competencia)
+  VALUES (left(coalesce(p -> 'importacao' ->> 'nome_arquivo', 'arquivo'), 200), p -> 'importacao' ->> 'formato',
+          nullif(p -> 'importacao' ->> 'id_cartao', '')::INTEGER, nullif(p -> 'importacao' ->> 'id_conta', '')::INTEGER,
+          p -> 'importacao' ->> 'competencia')
+  RETURNING id_importacao INTO v_imp;
+  FOR i IN SELECT * FROM jsonb_array_elements(p -> 'itens') LOOP
+    IF EXISTS (SELECT 1 FROM importacao_item WHERE chave_unica = i ->> 'chave') THEN
+      v_ignorados := v_ignorados + 1;
+      CONTINUE;
+    END IF;
+    v_compra := NULL; v_lanc := NULL;
+    IF i ? 'compra' THEN
+      v_compra := criar_compra(i);
+    ELSE
+      l := i -> 'lancamento';
+      INSERT INTO lancamento (tipo, data_lancamento, descricao, valor_centavos, id_categoria, id_conta, forma, pago, origem)
+      VALUES (l ->> 'tipo', (l ->> 'data_lancamento')::DATE, l ->> 'descricao', (l ->> 'valor_centavos')::BIGINT,
+              nullif(l ->> 'id_categoria', '')::INTEGER, (l ->> 'id_conta')::INTEGER, 'OUTRO', TRUE, 'IMPORT')
+      RETURNING id_lancamento INTO v_lanc;
+    END IF;
+    INSERT INTO importacao_item (id_importacao, chave_unica, id_compra, id_lancamento) VALUES (v_imp, i ->> 'chave', v_compra, v_lanc);
+    v_criados := v_criados + 1;
+  END LOOP;
+  UPDATE importacao SET quantidade_itens = v_criados WHERE id_importacao = v_imp;
+  RETURN jsonb_build_object('idImportacao', v_imp, 'criados', v_criados, 'ignorados', v_ignorados);
+END $$;
+
+REVOKE EXECUTE ON FUNCTION meu_usuario(), entrar_casa(TEXT), criar_compra(JSONB), antecipar_parcelas(INTEGER, JSONB), importar(JSONB), usuario_atual(), eh_membro() FROM PUBLIC, anon;
+GRANT  EXECUTE ON FUNCTION meu_usuario(), entrar_casa(TEXT), criar_compra(JSONB), antecipar_parcelas(INTEGER, JSONB), importar(JSONB), usuario_atual(), eh_membro() TO authenticated;
+`,n=`-- Só para testes e para o modo local (PGlite). NÃO rodar no Supabase: lá o schema auth já existe.
+-- Simula auth.uid() e auth.jwt() lendo configurações da sessão.
+CREATE SCHEMA IF NOT EXISTS auth;
+CREATE OR REPLACE FUNCTION auth.uid() RETURNS UUID LANGUAGE sql STABLE AS $$
+  SELECT nullif(current_setting('local.uid', true), '')::UUID
+$$;
+CREATE OR REPLACE FUNCTION auth.jwt() RETURNS JSONB LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object('email', nullif(current_setting('local.email', true), ''))
+$$;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated; END IF;
+END $$;
+GRANT USAGE ON SCHEMA auth TO authenticated, anon;
+GRANT USAGE ON SCHEMA public TO authenticated, anon;
+`,r=[{nome:`001_estrutura.sql`,sql:e},{nome:`002_seguranca.sql`,sql:t}],i=n;export{i as AUTH_SIMULADO,r as MIGRACOES};
