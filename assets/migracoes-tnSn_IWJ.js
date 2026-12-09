@@ -417,7 +417,27 @@ UPDATE compra
    SET descricao = btrim(regexp_replace(regexp_replace(descricao, '[\\s\\-–]*\\(?\\s*parc(ela)?\\.?\\s*\\d{1,3}\\s*(/|de)\\s*\\d{1,3}\\s*\\)?', '', 'i'), '\\s+', ' ', 'g'))
  WHERE origem = 'IMPORT' AND descricao ~* 'parc(ela)?\\.?\\s*\\d{1,3}\\s*(/|de)\\s*\\d{1,3}'
    AND btrim(regexp_replace(descricao, '[\\s\\-–]*\\(?\\s*parc(ela)?\\.?\\s*\\d{1,3}\\s*(/|de)\\s*\\d{1,3}\\s*\\)?', '', 'i')) <> '';
-`,i=`-- Só para testes e para o modo local (PGlite). NÃO rodar no Supabase: lá o schema auth já existe.
+`,i=`-- Reajuste de fixos (academia, escola, condomínio): novo valor a partir de um mês, com histórico.
+CREATE TABLE recorrente_reajuste (
+  id_recorrente_reajuste  SERIAL PRIMARY KEY,
+  id_recorrente           INTEGER      NOT NULL REFERENCES recorrente(id_recorrente) ON DELETE CASCADE,
+  competencia_inicio      CHAR(7)      NOT NULL CHECK (competencia_inicio ~ '^\\d{4}-(0[1-9]|1[0-2])$'),
+  valor_centavos          BIGINT       NOT NULL CHECK (valor_centavos >= 0),
+  id_usuario              INTEGER      REFERENCES usuario(id_usuario) DEFAULT usuario_atual(),
+  criado_em               TIMESTAMPTZ  NOT NULL DEFAULT now(),
+  UNIQUE (id_recorrente, competencia_inicio)
+);
+
+-- Mês do ano em que o fixo costuma reajustar (1–12): gera alerta para confirmar o valor novo
+ALTER TABLE recorrente ADD COLUMN mes_reajuste SMALLINT CHECK (mes_reajuste BETWEEN 1 AND 12);
+
+ALTER TABLE recorrente_reajuste ENABLE ROW LEVEL SECURITY;
+CREATE POLICY membro_tudo ON recorrente_reajuste FOR ALL TO authenticated USING (eh_membro()) WITH CHECK (eh_membro());
+REVOKE ALL ON recorrente_reajuste FROM anon;
+REVOKE ALL ON SEQUENCE recorrente_reajuste_id_recorrente_reajuste_seq FROM anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON recorrente_reajuste TO authenticated;
+GRANT USAGE, SELECT ON SEQUENCE recorrente_reajuste_id_recorrente_reajuste_seq TO authenticated;
+`,a=`-- Só para testes e para o modo local (PGlite). NÃO rodar no Supabase: lá o schema auth já existe.
 -- Simula auth.uid() e auth.jwt() lendo configurações da sessão.
 CREATE SCHEMA IF NOT EXISTS auth;
 CREATE OR REPLACE FUNCTION auth.uid() RETURNS UUID LANGUAGE sql STABLE AS $$
@@ -432,4 +452,4 @@ DO $$ BEGIN
 END $$;
 GRANT USAGE ON SCHEMA auth TO authenticated, anon;
 GRANT USAGE ON SCHEMA public TO authenticated, anon;
-`,a=[{nome:`001_estrutura.sql`,sql:e},{nome:`002_seguranca.sql`,sql:t},{nome:`003_financiamento.sql`,sql:n},{nome:`004_faturas_anteriores.sql`,sql:r}],o=i;export{o as AUTH_SIMULADO,a as MIGRACOES};
+`,o=[{nome:`001_estrutura.sql`,sql:e},{nome:`002_seguranca.sql`,sql:t},{nome:`003_financiamento.sql`,sql:n},{nome:`004_faturas_anteriores.sql`,sql:r},{nome:`005_reajuste.sql`,sql:i}],s=a;export{s as AUTH_SIMULADO,o as MIGRACOES};
