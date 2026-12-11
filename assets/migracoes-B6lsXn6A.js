@@ -441,7 +441,70 @@ GRANT USAGE, SELECT ON SEQUENCE recorrente_reajuste_id_recorrente_reajuste_seq T
 ALTER TABLE recorrente ADD COLUMN debito_automatico BOOLEAN NOT NULL DEFAULT FALSE;
 -- dia_vencimento passa a ser o N-ésimo dia útil do mês (ex.: 5º dia útil)
 ALTER TABLE recorrente ADD COLUMN dia_util BOOLEAN NOT NULL DEFAULT FALSE;
-`,o=`-- Só para testes e para o modo local (PGlite). NÃO rodar no Supabase: lá o schema auth já existe.
+`,o=`-- Desfazer ou mover uma importação (ex.: fatura importada no cartão errado).
+
+-- Faturas "pagas antes do app" (sem conta) de competências anteriores à importada que ficaram sem nenhuma parcela
+CREATE FUNCTION limpar_faturas_orfas(p_id_cartao INTEGER, p_competencia CHAR(7)) RETURNS INTEGER
+  LANGUAGE plpgsql SET search_path = public AS $$
+DECLARE v_n INTEGER;
+BEGIN
+  DELETE FROM fatura f
+   WHERE f.id_cartao = p_id_cartao AND f.id_conta IS NULL AND f.competencia < p_competencia
+     AND NOT EXISTS (SELECT 1 FROM parcela p JOIN compra c ON c.id_compra = p.id_compra
+                      WHERE c.id_cartao = f.id_cartao AND p.competencia = f.competencia);
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  RETURN v_n;
+END $$;
+
+CREATE FUNCTION desfazer_importacao(p_id_importacao INTEGER) RETURNS JSONB
+  LANGUAGE plpgsql SET search_path = public AS $$
+DECLARE
+  v_imp importacao;
+  v_compras INTEGER; v_lancamentos INTEGER; v_faturas INTEGER := 0;
+BEGIN
+  SELECT * INTO v_imp FROM importacao WHERE id_importacao = p_id_importacao;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Importação não encontrada'; END IF;
+  DELETE FROM compra WHERE id_compra IN (SELECT id_compra FROM importacao_item WHERE id_importacao = p_id_importacao AND id_compra IS NOT NULL);
+  GET DIAGNOSTICS v_compras = ROW_COUNT;
+  DELETE FROM lancamento WHERE id_lancamento IN (SELECT id_lancamento FROM importacao_item WHERE id_importacao = p_id_importacao AND id_lancamento IS NOT NULL);
+  GET DIAGNOSTICS v_lancamentos = ROW_COUNT;
+  IF v_imp.id_cartao IS NOT NULL AND v_imp.competencia IS NOT NULL THEN
+    v_faturas := limpar_faturas_orfas(v_imp.id_cartao, v_imp.competencia);
+  END IF;
+  DELETE FROM importacao WHERE id_importacao = p_id_importacao;
+  RETURN jsonb_build_object('compras', v_compras, 'lancamentos', v_lancamentos, 'faturas', v_faturas);
+END $$;
+
+CREATE FUNCTION mover_importacao(p_id_importacao INTEGER, p_id_cartao INTEGER) RETURNS JSONB
+  LANGUAGE plpgsql SET search_path = public AS $$
+DECLARE
+  v_imp importacao;
+  v_compras INTEGER;
+BEGIN
+  SELECT * INTO v_imp FROM importacao WHERE id_importacao = p_id_importacao;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Importação não encontrada'; END IF;
+  IF v_imp.id_cartao IS NULL THEN RAISE EXCEPTION 'Só fatura de cartão pode ser movida; extrato de conta, desfaça e importe de novo'; END IF;
+  IF v_imp.id_cartao = p_id_cartao THEN RAISE EXCEPTION 'A importação já está neste cartão'; END IF;
+  IF NOT EXISTS (SELECT 1 FROM cartao WHERE id_cartao = p_id_cartao) THEN RAISE EXCEPTION 'Cartão não encontrado'; END IF;
+  IF EXISTS (SELECT 1 FROM importacao_item a JOIN importacao_item b
+               ON b.chave_unica = regexp_replace(a.chave_unica, '^CARTAO:\\d+', 'CARTAO:' || p_id_cartao)
+              WHERE a.id_importacao = p_id_importacao) THEN
+    RAISE EXCEPTION 'Esta fatura já foi importada no cartão de destino: desfaça esta importação em vez de mover';
+  END IF;
+  UPDATE compra SET id_cartao = p_id_cartao
+   WHERE id_compra IN (SELECT id_compra FROM importacao_item WHERE id_importacao = p_id_importacao AND id_compra IS NOT NULL);
+  GET DIAGNOSTICS v_compras = ROW_COUNT;
+  UPDATE importacao_item SET chave_unica = regexp_replace(chave_unica, '^CARTAO:\\d+', 'CARTAO:' || p_id_cartao)
+   WHERE id_importacao = p_id_importacao;
+  UPDATE importacao SET id_cartao = p_id_cartao WHERE id_importacao = p_id_importacao;
+  PERFORM limpar_faturas_orfas(v_imp.id_cartao, coalesce(v_imp.competencia, '9999-12'));
+  IF v_imp.competencia IS NOT NULL THEN PERFORM quitar_faturas_anteriores(p_id_cartao, v_imp.competencia); END IF;
+  RETURN jsonb_build_object('compras', v_compras);
+END $$;
+
+REVOKE EXECUTE ON FUNCTION limpar_faturas_orfas(INTEGER, CHAR), desfazer_importacao(INTEGER), mover_importacao(INTEGER, INTEGER) FROM PUBLIC, anon;
+GRANT  EXECUTE ON FUNCTION limpar_faturas_orfas(INTEGER, CHAR), desfazer_importacao(INTEGER), mover_importacao(INTEGER, INTEGER) TO authenticated;
+`,s=`-- Só para testes e para o modo local (PGlite). NÃO rodar no Supabase: lá o schema auth já existe.
 -- Simula auth.uid() e auth.jwt() lendo configurações da sessão.
 CREATE SCHEMA IF NOT EXISTS auth;
 CREATE OR REPLACE FUNCTION auth.uid() RETURNS UUID LANGUAGE sql STABLE AS $$
@@ -456,4 +519,4 @@ DO $$ BEGIN
 END $$;
 GRANT USAGE ON SCHEMA auth TO authenticated, anon;
 GRANT USAGE ON SCHEMA public TO authenticated, anon;
-`,s=[{nome:`001_estrutura.sql`,sql:e},{nome:`002_seguranca.sql`,sql:t},{nome:`003_financiamento.sql`,sql:n},{nome:`004_faturas_anteriores.sql`,sql:r},{nome:`005_reajuste.sql`,sql:i},{nome:`006_debito_automatico.sql`,sql:a}],c=o;export{c as AUTH_SIMULADO,s as MIGRACOES};
+`,c=[{nome:`001_estrutura.sql`,sql:e},{nome:`002_seguranca.sql`,sql:t},{nome:`003_financiamento.sql`,sql:n},{nome:`004_faturas_anteriores.sql`,sql:r},{nome:`005_reajuste.sql`,sql:i},{nome:`006_debito_automatico.sql`,sql:a},{nome:`007_desfazer_importacao.sql`,sql:o}],l=s;export{l as AUTH_SIMULADO,c as MIGRACOES};
